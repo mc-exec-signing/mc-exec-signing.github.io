@@ -1,0 +1,15 @@
+{
+ "schema": "mc-registry-export/1",
+ "version": 2,
+ "head": "6e263f3b0ac60404e8cf3e248ae53d6dc88b03170449f1506077474e656622f7",
+ "rp_id": "mc-exec-signing.github.io",
+ "origin": "https://mc-exec-signing.github.io",
+ "executive_id": "adam",
+ "credentials": [
+  {
+   "cred_id": "tpx4gNXy0pSGJ5bz28pzVg",
+   "pub": "pQECAyYgASFYIImBudu32sBkFpK6BzOBR43ysiCfFV2Yzzvvoambf-VzIlggqfq7NTNMAbeqphK5f_0PugOUDtEQiqj4K_Qa3Ohf8oA",
+   "fp": "2480-B43F-9A92-9F18-7B4B"
+  }
+ ]
+}
