@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Executive key enrollment</title>
+<style>body{font:17px system-ui;margin:20px;max-width:34em}button{font:inherit;padding:.7em 1.1em;margin:.4em 0}
+code,textarea{font:14px ui-monospace,monospace;word-break:break-all}textarea{width:100%;height:9em}.fp{font:28px ui-monospace,monospace;letter-spacing:.05em}</style></head>
+<body>
+<h2>Enroll approval key</h2>
+<p id="s">Type the one-time code shown in the PC window.</p>
+<p><input id="n" size="14" autocapitalize="characters" autocomplete="off" style="font:22px ui-monospace,monospace" placeholder="code from PC"></p>
+<button id="go" hidden>Create approval key</button>
+<div id="out" hidden>
+ <p>1. Type this RESULT CODE into the PC window:</p><p class="fp" id="code"></p><p>Key fingerprint (for your records): <code id="fp"></code></p>
+ <p>2. Copy the result and send it to yourself (email or Notes), open it on the PC, copy it and paste it into the PC window:</p>
+ <button id="cp">Copy result</button><textarea id="res" readonly></textarea>
+</div>
+<script>
+const b64u=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+const hex=b=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');
+const clean=t=>t.toUpperCase().replace(/[^A-Z0-9]/g,'');
+let nonce=clean(location.hash.slice(1));
+const s=document.getElementById('s'),go=document.getElementById('go');
+const nin=document.getElementById('n');
+function ready(){nonce=clean(nin.value||nonce);if(/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{10}$/.test(nonce)){s.textContent='Ready. This creates a key on this device, protected by Face ID / Windows Hello.';go.hidden=false}else{go.hidden=true;s.textContent='Type the 10-character code shown in the PC window.'}}
+nin.value=nonce;nin.oninput=ready;ready();
+go.onclick=async()=>{
+ try{
+  const ch=await crypto.subtle.digest('SHA-256',new TextEncoder().encode('mc-enroll|'+nonce));
+  const cred=await navigator.credentials.create({publicKey:{
+    challenge:ch, rp:{id:location.hostname,name:'Meteor Catchers Executive'},
+    user:{id:crypto.getRandomValues(new Uint8Array(16)),name:'executive',displayName:'Executive'},
+    pubKeyCredParams:[{type:'public-key',alg:-7}], attestation:'none',
+    authenticatorSelection:{residentKey:'required',userVerification:'required'}, timeout:120000}});
+  const spki=new Uint8Array(cred.response.getPublicKey()); const pt=spki.slice(spki.length-65);
+  if(pt[0]!==4) throw new Error('unexpected key format');
+  const g=(hx,n)=>hx.slice(0,n).toUpperCase().match(/.{4}/g).join('-');
+  const h=await crypto.subtle.digest('SHA-256',new Uint8Array([...new TextEncoder().encode('mc-fp|'),...pt.slice(1)]));
+  document.getElementById('fp').textContent=g(hex(h),20);
+  const blob='mc1.'+b64u(new TextEncoder().encode(JSON.stringify({a:b64u(cred.response.attestationObject),c:b64u(cred.response.clientDataJSON),id:cred.id})));
+  const bh=await crypto.subtle.digest('SHA-256',new TextEncoder().encode('mc-blob|'+blob));
+  document.getElementById('code').textContent=g(hex(bh),16);
+  document.getElementById('res').value=blob;
+  document.getElementById('out').hidden=false; go.hidden=true;
+ }catch(e){s.textContent='Failed: '+e.name+' (nothing was saved). Close this page and run the launcher again.'}};
+document.getElementById('cp').onclick=()=>{const t=document.getElementById('res');t.select();navigator.clipboard.writeText(t.value)};
+</script></body></html>
