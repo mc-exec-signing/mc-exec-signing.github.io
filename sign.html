@@ -32,7 +32,7 @@ textarea{width:100%;height:8em}button{font:inherit;padding:.8em 1.2em;margin:.5e
 function canon(v) {
   if (v === null || typeof v === 'boolean') return JSON.stringify(v);
   if (typeof v === 'number') { if (!Number.isInteger(v) || !Number.isSafeInteger(v)) throw new Error('non-integer number'); return String(v); }
-  if (typeof v === 'string') return JSON.stringify(v).replace(/[\u007f-￿]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+  if (typeof v === 'string') return JSON.stringify(v).replace(/[\u007f- ]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
   if (Array.isArray(v)) return '[' + v.map(canon).join(',') + ']';
   if (typeof v === 'object') { const k = Object.keys(v).sort(); k.forEach(x => { if (/[^\x20-\x7e]/.test(x)) throw new Error('non-ascii key'); }); return '{' + k.map(x => canon(x) + ':' + canon(v[x])).join(',') + '}'; }
   throw new Error('unsupported type');
@@ -65,10 +65,14 @@ function recFromLink(p, d, nowSec, rnd) {
     head_sha: p.head_sha, evidence: p.evidence, decision: d, feedback: '', executive_id: 'adam', issued_at: nowSec, challenge: rnd(8) });
 }
 //PURE-END
+// Enrolled credentials, written by build_sign_v2.py from the registry export. The phone is asked for these credential ids ONLY.
+const AUTHORIZED = [{"id":"tpx4gNXy0pSGJ5bz28pzVg","transports":[]}];
+const allowList = () => AUTHORIZED.map(a => { const d = { type: 'public-key', id: unb64u(a.id) }; if (a.transports.length) d.transports = a.transports.slice(); return d; });
 const $ = id => document.getElementById(id);
 function row(parent, text) { const d = document.createElement('div'); d.textContent = text; parent.appendChild(d); }
 (async () => {
   try {
+    if (!AUTHORIZED.length) throw new Error('no enrolled key is built into this page');
     // Only review links are accepted (the review fixes what is decided; this phone adds the time and a fresh id). No ready-made records.
     const q = /^#p=([A-Za-z0-9_-]+)&d=(YES|NO)$/.exec(location.hash);
     if (!q || q[1].length > 20000) throw new Error('no decision in the address');
@@ -91,7 +95,7 @@ function row(parent, text) { const d = document.createElement('div'); d.textCont
     $('go').onclick = async () => {
       $('go').disabled = true;
       try {
-        const cred = await navigator.credentials.get({ publicKey: { challenge: ch, rpId: location.hostname, userVerification: 'required', timeout: 120000 } });
+        const cred = await navigator.credentials.get({ publicKey: { challenge: ch, rpId: location.hostname, allowCredentials: allowList(), userVerification: 'required', timeout: 120000 } });
         const r = cred.response;
         const assertion = { id: cred.id, rawId: b64u(cred.rawId), type: 'public-key', response: { authenticatorData: b64u(r.authenticatorData), clientDataJSON: b64u(r.clientDataJSON), signature: b64u(r.signature) }, clientExtensionResults: {} };
         if (r.userHandle) assertion.response.userHandle = b64u(r.userHandle);
