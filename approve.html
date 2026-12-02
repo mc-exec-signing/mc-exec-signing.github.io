@@ -1,0 +1,447 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" id="csp" content="default-src 'none'; script-src 'sha256-wThRe+6oZ6OEH/b4fuWI1yHuHq0qvs1/n8WFd4IQFQ0='; style-src 'sha256-AzCnzrwxxMqPX/VOmLss+4lPTKgUtOeNfOMLox2LyOA='; connect-src https://mythos-approval-inbox.bluestem16173.workers.dev; base-uri 'none'; form-action 'none'; img-src 'none'">
+<meta name="mc-mailbox" id="cfg" content="https://mythos-approval-inbox.bluestem16173.workers.dev">
+<title>Approve</title>
+<style>
+:root{color-scheme:light dark;--bg:#fff;--fg:#111;--mut:#555;--card:#f3f3f3;--line:#d4d4d4;--ok:#0a6b2d;--okbg:#e3f3e8;--bad:#a01818;--badbg:#fbe7e7;--btn:#0a6b2d;--btnfg:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#101010;--fg:#f0f0f0;--mut:#b0b0b0;--card:#1c1c1c;--line:#3a3a3a;--ok:#6fdc97;--okbg:#10301c;--bad:#ff9a9a;--badbg:#3a1616;--btn:#1a7f41;--btnfg:#fff}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--fg);font:18px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:34em;margin:0 auto;padding:16px 16px 40px}
+h1{font-size:1.5em;margin:.2em 0 .1em}
+.mut{color:var(--mut);font-size:.9em;margin:.2em 0}
+.chip{display:inline-block;padding:.2em .7em;border-radius:1em;background:var(--card);border:1px solid var(--line);font-size:.85em;margin:0 0 .4em}
+.prompt{white-space:pre-wrap;word-break:break-word;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;max-height:46vh;overflow:auto;margin:.6em 0 .2em;font-size:1em}
+.big{display:block;width:100%;min-height:76px;border:0;border-radius:16px;background:var(--btn);color:var(--btnfg);font:inherit;font-size:1.3em;font-weight:700;margin:.9em 0 .4em;padding:.6em 1em}
+.big:disabled{opacity:.55}
+.big.alt{background:var(--card);color:var(--fg);border:2px solid var(--line)}
+.box{border-radius:10px;padding:12px;margin:.6em 0}
+.bad{background:var(--badbg);color:var(--bad)}
+.state{font-size:2.2em;font-weight:800;margin:.3em 0 .1em}
+.st-ok{color:var(--ok)}.st-bad{color:var(--bad)}.st-wait{color:var(--mut)}
+details{margin:.8em 0}summary{padding:.4em 0}
+dl{margin:.3em 0}dt{color:var(--mut);font-size:.8em;margin-top:.6em}dd{margin:0;word-break:break-all;font:14px ui-monospace,monospace}
+textarea{width:100%;height:7em;font:13px ui-monospace,monospace;word-break:break-all}
+</style></head>
+<body>
+<main>
+<noscript><p class="box bad">This page needs JavaScript.</p></noscript>
+<p id="chip" class="chip" role="status" aria-live="polite">Checking this request</p>
+<div id="problem" class="box bad" role="alert" hidden></div>
+<section id="card" hidden>
+ <h1 id="title"></h1>
+ <p id="where" class="mut"></p>
+ <div id="prompt" class="prompt" tabindex="0"></div>
+ <p class="mut">This is the exact text you are approving.</p>
+ <button id="go" class="big" type="button" disabled>Approve with Face ID</button>
+ <p id="note" class="mut" role="status"></p>
+ <details><summary>Details</summary><dl id="det"></dl></details>
+</section>
+<section id="result" hidden>
+ <div id="rstate" class="state st-wait"></div>
+ <p id="rdetail"></p>
+ <p id="rreceipt" class="mut"></p>
+ <button id="retry" class="big" type="button" hidden>Send again</button>
+</section>
+<details id="fallback" hidden>
+ <summary>Mailbox unreachable? Backup code</summary>
+ <p class="mut">Only for an outage. Copy this code and give it to the review where it asks for an approval code.</p>
+ <textarea id="code" readonly></textarea>
+ <button id="copy" class="big alt" type="button">Copy code</button>
+</details>
+</main>
+<script>
+'use strict';
+// MYTHOS approval page: shows ONE request, asks for ONE Face ID, sends the signed decision to the mailbox. No credentials, no external code.
+// Canonical JSON, envelope validation and decision_id are the same functions as the mailbox Worker (cloudflare/worker/src/index.js) and envelope.py.
+const RP_ID = 'mc-exec-signing.github.io';
+const PAGE_ORIGIN = 'https://mc-exec-signing.github.io';
+const SCOPES = {
+  'game:approve-revision': { action: 'approve_revision', title: 'Approve this revision' },
+  'music:approve-cut': { action: 'approve_cut', title: 'Approve this cut' },
+};
+const L = { MAX_ENVELOPE: 4096, MAX_WINDOW: 604800, MAX_EVIDENCE: 16, MAX_DEPTH: 8, MAX_LINK: 20000, MAX_PROMPT_CP: 6000, MAX_SUBMISSION: 8192,
+  MAX_BODY: 14000, MAX_ASSERTION: 3072, MAX_TOKEN: 6000, DEFAULT_TTL: 86400, MIN_TTL: 3600, REFRESH_AFTER: 600, TIMEOUT_MS: 15000 };
+const AUTO_DELAYS = [1500, 4000];            // automatic retries after the first try (3 tries in all), then the person taps "Send again"
+const DEFAULT_WAIT = { 429: 60, 503: 30 };   // Retry-After is not readable cross-origin unless the Worker exposes it, so these are the fallback waits
+const STORE_PREFIX = 'mc-approve/1:';
+// Enrolled credentials, written by build_approve.py --registry from the registry export: [{id: base64url, transports: [...]}]. The phone is asked for these ids ONLY,
+// so a phone that holds several passkeys for this site cannot pick another one. null = build without a registry (tests only): no allowCredentials, as before.
+const AUTHORIZED = [{"id":"tpx4gNXy0pSGJ5bz28pzVg","transports":[]}];
+const SERVER_CODES = ['too_large', 'content_type', 'bad_json', 'bad_encoding', 'shape', 'envelope', 'assertion', 'not_canonical', 'id_mismatch',
+  'rate_limited', 'unavailable', 'origin', 'method_not_allowed', 'rejected', 'internal', 'not_found'];
+
+class UserError extends Error {}
+
+// ------------------------------------------------------------------------------------------------ canonical JSON (same as Worker / envelope.py)
+const hex4 = c => '\\u' + c.toString(16).padStart(4, '0');
+function encStr(s) {
+  let out = '"';
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 0x22) out += '\\"';
+    else if (c === 0x5c) out += '\\\\';
+    else if (c === 10) out += '\\n';
+    else if (c === 13) out += '\\r';
+    else if (c === 9) out += '\\t';
+    else if (c === 8) out += '\\b';
+    else if (c === 12) out += '\\f';
+    else if (c >= 0xd800 && c <= 0xdbff) {
+      const d = s.charCodeAt(i + 1);
+      if (!(d >= 0xdc00 && d <= 0xdfff)) throw new Error('lone surrogate');
+      out += hex4(c) + hex4(d); i++;
+    } else if (c >= 0xdc00 && c <= 0xdfff) throw new Error('lone surrogate');
+    else if (c < 0x20 || c >= 0x7f) out += hex4(c);
+    else out += s[i];
+  }
+  return out + '"';
+}
+function enc(v, depth) {
+  if (depth > L.MAX_DEPTH) throw new Error('too deep');
+  if (v === null) return 'null';
+  if (v === true) return 'true';
+  if (v === false) return 'false';
+  if (typeof v === 'number') { if (!Number.isSafeInteger(v)) throw new Error('integers only'); return String(v); }
+  if (typeof v === 'string') return encStr(v);
+  if (Array.isArray(v)) return '[' + v.map(x => enc(x, depth + 1)).join(',') + ']';
+  if (typeof v === 'object') {
+    const keys = Object.keys(v);
+    for (const k of keys) if (!/^[\x20-\x7e]+$/.test(k)) throw new Error('bad key');
+    keys.sort();
+    return '{' + keys.map(k => encStr(k) + ':' + enc(v[k], depth + 1)).join(',') + '}';
+  }
+  throw new Error('unsupported type');
+}
+const canonical = v => enc(v, 0);
+const utf8 = s => new TextEncoder().encode(s);
+const hex = u => Array.from(u, x => x.toString(16).padStart(2, '0')).join('');
+async function sha256Bytes(input) { return new Uint8Array(await crypto.subtle.digest('SHA-256', typeof input === 'string' ? utf8(input) : input)); }
+async function sha256Hex(input) { return hex(await sha256Bytes(input)); }
+function b64u(buf) {
+  const u = new Uint8Array(buf); let s = '';
+  for (let i = 0; i < u.length; i += 0x2000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x2000));
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function unb64u(s) {
+  if (!/^[A-Za-z0-9_-]*$/.test(s) || s.length % 4 === 1) throw new Error('bad base64url');
+  s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '=';
+  const bin = atob(s), u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u;
+}
+
+// ------------------------------------------------------------------------------------------------ envelope (mirrors Worker validateEnvelope == envelope.validate_envelope)
+const HEX64 = /^[0-9a-f]{64}$/, FP_RE = /^[0-9A-F]{4}(-[0-9A-F]{4}){4}$/, NONCE_RE = /^[0-9a-f]{16,64}$/;
+const SCOPE_RE = /^[a-z][a-z0-9]{0,30}:[a-z][a-z0-9-]{0,60}$/, ACTION_RE = /^[a-z][a-z0-9_-]{0,60}$/;
+const ENV_FIELDS = ['schema', 'scope', 'project', 'item', 'version', 'action', 'prompt_sha256', 'evidence_sha256', 'issued_at', 'expires_at', 'nonce', 'owner_key_fingerprint', 'decision_id'];
+const isInt = x => typeof x === 'number' && Number.isSafeInteger(x);
+const isObj = x => x !== null && typeof x === 'object' && !Array.isArray(x);
+function cleanText(s, max) {
+  if (typeof s !== 'string') return false;
+  let n = 0;
+  for (const ch of s) { const o = ch.codePointAt(0); if (o < 0x20 || o === 0x7f || (o >= 0xd800 && o <= 0xdfff)) return false; if (++n > max) return false; }
+  return n >= 1;
+}
+function validateEnvelope(rec) {
+  if (!isObj(rec)) return 'envelope is not an object';
+  const keys = Object.keys(rec);
+  if (keys.length !== ENV_FIELDS.length || !ENV_FIELDS.every(k => Object.prototype.hasOwnProperty.call(rec, k))) return 'fields';
+  if (rec.schema !== 'mc-inbox-envelope/1') return 'schema';
+  if (typeof rec.scope !== 'string' || !SCOPE_RE.test(rec.scope)) return 'scope';
+  if (!cleanText(rec.project, 100) || !cleanText(rec.item, 200)) return 'project or item';
+  if (!isInt(rec.version) || rec.version < 1 || rec.version > 1e9) return 'version';
+  if (typeof rec.action !== 'string' || !ACTION_RE.test(rec.action)) return 'action';
+  if (typeof rec.prompt_sha256 !== 'string' || !HEX64.test(rec.prompt_sha256)) return 'prompt hash';
+  const ev = rec.evidence_sha256;
+  if (!Array.isArray(ev) || ev.length > L.MAX_EVIDENCE || ev.some(e => typeof e !== 'string' || !HEX64.test(e))) return 'evidence';
+  for (let i = 1; i < ev.length; i++) if (!(ev[i - 1] < ev[i])) return 'evidence order';
+  for (const k of ['issued_at', 'expires_at']) if (!isInt(rec[k]) || rec[k] < 1) return k;
+  if (rec.expires_at <= rec.issued_at) return 'expiry order';
+  if (rec.expires_at - rec.issued_at > L.MAX_WINDOW) return 'window';
+  if (typeof rec.nonce !== 'string' || !NONCE_RE.test(rec.nonce)) return 'nonce';
+  if (typeof rec.owner_key_fingerprint !== 'string' || !FP_RE.test(rec.owner_key_fingerprint)) return 'fingerprint';
+  if (typeof rec.decision_id !== 'string' || !HEX64.test(rec.decision_id)) return 'decision id';
+  try { if (canonical(rec).length > L.MAX_ENVELOPE) return 'envelope too large'; } catch (e) { return 'not canonicalizable'; }
+  return '';
+}
+const withoutId = env => { const b = {}; for (const k of Object.keys(env)) if (k !== 'decision_id') b[k] = env[k]; return b; };
+const decisionIdOf = env => sha256Hex(canonical(withoutId(env)));          // == the WebAuthn challenge (as bytes)
+
+// ------------------------------------------------------------------------------------------------ the request in the link
+// Link: <this page>#p=<base64url(JSON)>  with keys scope, project, item, version, action, prompt, evidence_sha256, fp [, ttl][, rid]
+// code points that are invisible or reorder text (controls except tab/newline/return, soft hyphen, zero-width, bidi, line/paragraph separators, BOM)
+const HIDDEN_RANGES = [[0, 8], [11, 12], [14, 31], [127, 159], [173, 173], [1564, 1564], [6158, 6158], [8203, 8207], [8232, 8238], [8288, 8303], [65279, 65279], [65529, 65531]];
+function hasHidden(s) { for (const ch of s) { const o = ch.codePointAt(0); for (const r of HIDDEN_RANGES) if (o >= r[0] && o <= r[1]) return true; } return false; }
+function wellFormed(s) {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) { const d = s.charCodeAt(i + 1); if (d >= 0xdc00 && d <= 0xdfff) i++; else return false; }
+    else if (c >= 0xdc00 && c <= 0xdfff) return false;
+  }
+  return true;
+}
+function parseRequest(hash) {
+  const m = /^#p=([A-Za-z0-9_-]{1,20000})$/.exec(hash || '');
+  if (!m) throw new UserError('Open this page from an approval link.');
+  let p;
+  try { p = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(unb64u(m[1]))); } catch (e) { throw new UserError('This link is damaged. Ask for a new one.'); }
+  if (!isObj(p)) throw new UserError('This link is damaged. Ask for a new one.');
+  const need = ['scope', 'project', 'item', 'version', 'action', 'prompt', 'evidence_sha256', 'fp'], opt = ['ttl', 'rid'];
+  for (const k of need) if (!(k in p)) throw new UserError('This link is incomplete. Ask for a new one.');
+  if (!Object.keys(p).every(k => need.includes(k) || opt.includes(k))) throw new UserError('This link has unexpected content. Ask for a new one.');
+  const sc = typeof p.scope === 'string' && Object.prototype.hasOwnProperty.call(SCOPES, p.scope) ? SCOPES[p.scope] : null;
+  if (!sc) throw new UserError('This page does not handle this kind of request.');
+  if (p.action !== sc.action) throw new UserError('This page only sends approvals. This link asks for something else.');
+  if (typeof p.prompt !== 'string' || !p.prompt.length || !wellFormed(p.prompt) || Array.from(p.prompt).length > L.MAX_PROMPT_CP) throw new UserError('The text to approve is missing or too long.');
+  if (hasHidden(p.prompt)) throw new UserError('The text to approve contains hidden characters, so it is not shown. Ask for a new link.');
+  if (!Array.isArray(p.evidence_sha256) || p.evidence_sha256.length > L.MAX_EVIDENCE || p.evidence_sha256.some(e => typeof e !== 'string' || !HEX64.test(e))) throw new UserError('This link has a bad evidence list.');
+  const ttl = 'ttl' in p ? p.ttl : L.DEFAULT_TTL;
+  if (!isInt(ttl) || ttl < L.MIN_TTL || ttl > L.MAX_WINDOW) throw new UserError('This link has a bad expiry.');
+  const rid = 'rid' in p ? p.rid : '';
+  if (typeof rid !== 'string' || !/^[A-Za-z0-9_-]{0,40}$/.test(rid)) throw new UserError('This link has a bad request id.');
+  if (typeof p.fp !== 'string' || !FP_RE.test(p.fp)) throw new UserError('This link has a bad key fingerprint.');
+  if (!cleanText(p.project, 100) || !cleanText(p.item, 200) || !isInt(p.version) || p.version < 1 || p.version > 1e9) throw new UserError('This link names a bad project, item or version.');
+  return { scope: p.scope, title: sc.title, action: sc.action, project: p.project, item: p.item, version: p.version, prompt: p.prompt,
+    evidence: Array.from(new Set(p.evidence_sha256)).sort(), fp: p.fp, ttl, rid };
+}
+async function requestKey(r, promptHash) {      // the same request (same link) always has the same key; time and nonce are not part of it
+  return sha256Hex(canonical({ scope: r.scope, project: r.project, item: r.item, version: r.version, action: r.action, prompt_sha256: promptHash,
+    evidence_sha256: r.evidence, fp: r.fp, ttl: r.ttl, rid: r.rid }));
+}
+async function buildEnvelope(r, nowSec, nonce) {
+  const env = { schema: 'mc-inbox-envelope/1', scope: r.scope, project: r.project, item: r.item, version: r.version, action: r.action,
+    prompt_sha256: await sha256Hex(r.prompt), evidence_sha256: r.evidence, issued_at: nowSec, expires_at: nowSec + r.ttl, nonce, owner_key_fingerprint: r.fp };
+  env.decision_id = await decisionIdOf(env);
+  const bad = validateEnvelope(env);
+  if (bad) throw new UserError('This request cannot be signed (' + bad + ').');
+  return env;
+}
+const tokenOf = (env, assertion) => 'mc-sig2.' + b64u(utf8(JSON.stringify({ e: env, a: assertion })));
+const receiptCode = id => id.slice(0, 12).toUpperCase().match(/.{4}/g).join('-');
+
+// ------------------------------------------------------------------------------------------------ what the authenticator returned
+async function assertionFrom(cred, challenge) {
+  const r = cred && cred.response;
+  if (!r || !r.authenticatorData || !r.clientDataJSON || !r.signature || typeof cred.id !== 'string') throw new Error('incomplete');
+  const cd = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array(r.clientDataJSON)));
+  if (cd.type !== 'webauthn.get' || cd.challenge !== b64u(challenge) || cd.origin !== PAGE_ORIGIN) throw new Error('wrong challenge or site');
+  const ad = new Uint8Array(r.authenticatorData);
+  if (ad.length < 37 || hex(ad.subarray(0, 32)) !== await sha256Hex(RP_ID)) throw new Error('wrong site');
+  if ((ad[32] & 0x01) === 0 || (ad[32] & 0x04) === 0) throw new Error('no Face ID');
+  const sig = new Uint8Array(r.signature);
+  if (sig.length < 8 || sig.length > 140) throw new Error('bad signature');
+  const a = { id: cred.id, rawId: b64u(cred.rawId), type: 'public-key',
+    response: { authenticatorData: b64u(ad), clientDataJSON: b64u(r.clientDataJSON), signature: b64u(sig) }, clientExtensionResults: {} };
+  if (r.userHandle && r.userHandle.byteLength) a.response.userHandle = b64u(r.userHandle);
+  if (canonical(a).length > L.MAX_ASSERTION) throw new Error('assertion too large');
+  return a;
+}
+function bodyOf(env, assertion) {
+  const token = tokenOf(env, assertion);
+  const sub = { envelope: env, assertion, er2_token: token };
+  const withTok = token.length <= L.MAX_TOKEN && canonical(sub).length <= L.MAX_SUBMISSION;
+  const out = withTok ? sub : { envelope: env, assertion };
+  if (canonical(out).length > L.MAX_SUBMISSION) throw new Error('too large');
+  const text = JSON.stringify(out);
+  if (utf8(text).length > L.MAX_BODY) throw new Error('too large');
+  return { text, token };
+}
+
+// ------------------------------------------------------------------------------------------------ talking to the mailbox
+function classify(status, retryAfterHeader, json) {
+  const code = json && typeof json.error === 'string' && SERVER_CODES.includes(json.error) ? json.error : '';
+  const ra = /^\d{1,5}$/.test(retryAfterHeader || '') ? Math.min(Number(retryAfterHeader), 3600) : 0;
+  if (status === 429) return { retryable: true, outage: true, wait: ra || DEFAULT_WAIT[429], msg: 'Too many tries just now.' };
+  if (status === 503) return { retryable: true, outage: true, wait: ra || DEFAULT_WAIT[503], msg: 'The mailbox is busy or unavailable.' };
+  if (status >= 500) return { retryable: true, outage: true, wait: 0, msg: 'The mailbox had an error.' };
+  return { retryable: false, outage: false, wait: 0, msg: 'The mailbox refused it (' + (code || status) + '). Start again from the review.' };
+}
+async function postOnce(url, bodyText, id) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), L.TIMEOUT_MS);
+  try {
+    const res = await fetch(url, { method: 'POST', mode: 'cors', credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
+      headers: { 'Content-Type': 'application/json' }, body: bodyText, signal: ctl.signal });
+    let json = null;
+    try { const t = await res.text(); if (t.length <= 4096) json = JSON.parse(t); } catch (e) { json = null; }
+    if (res.status === 200) {
+      const rc = json && json.ok === true && isObj(json.receipt) ? json.receipt : null;
+      if (rc && rc.id === id && isInt(rc.received_at)) return { sent: true, receipt: { id: rc.id, received_at: rc.received_at }, duplicate: json.duplicate === true };
+      return { sent: false, retryable: false, outage: false, wait: 0, msg: 'The mailbox answered, but not with a receipt for this decision. Do not rely on it.' };
+    }
+    return Object.assign({ sent: false }, classify(res.status, res.headers && res.headers.get ? res.headers.get('retry-after') : '', json));
+  } catch (e) {
+    return { sent: false, retryable: true, outage: true, wait: 0, msg: 'Could not reach the mailbox (no connection, or blocked).' };
+  } finally { clearTimeout(timer); }
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ------------------------------------------------------------------------------------------------ small storage (a signed decision waiting for delivery, or its receipt)
+const store = {
+  get(k) { try { return window.localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { window.localStorage.setItem(k, v); return true; } catch (e) { return false; } },
+  del(k) { try { window.localStorage.removeItem(k); } catch (e) { /* ignore */ } },
+  keys() { try { const n = window.localStorage.length, out = []; for (let i = 0; i < n && i < 200; i++) { const k = window.localStorage.key(i); if (typeof k === 'string' && k.startsWith(STORE_PREFIX)) out.push(k); } return out; } catch (e) { return []; } },
+};
+const allowList = () => AUTHORIZED.map(a => { const d = { type: 'public-key', id: unb64u(a.id) }; if (a.transports.length) d.transports = a.transports.slice(); return d; });
+const allowOpt = () => (AUTHORIZED === null ? {} : { allowCredentials: allowList() });
+const nowSec = () => Math.floor(Date.now() / 1000);
+function sweep() {
+  for (const k of store.keys()) {
+    try { const r = JSON.parse(store.get(k)); if (!r || !isInt(r.exp) || r.exp <= nowSec()) store.del(k); } catch (e) { store.del(k); }
+  }
+}
+function savedFor(key, req, promptHash) {
+  const raw = store.get(STORE_PREFIX + key);
+  if (!raw) return null;
+  try {
+    const r = JSON.parse(raw), b = JSON.parse(r.body), env = b.envelope, a = b.assertion;
+    if (r.v !== 1 || !isInt(r.exp) || r.exp <= nowSec() || env.expires_at !== r.exp || validateEnvelope(env) !== '' || !shapeOk(a)) throw new Error('bad');
+    if (r.id !== env.decision_id) throw new Error('bad');
+    const same = env.scope === req.scope && env.project === req.project && env.item === req.item && env.version === req.version && env.action === req.action &&
+      env.prompt_sha256 === promptHash && env.owner_key_fingerprint === req.fp && canonical(env.evidence_sha256) === canonical(req.evidence);
+    if (!same) throw new Error('bad');
+    return { env, assertion: a, body: r.body, state: r.state === 'sent' ? 'sent' : 'signed', receipt: r.receipt || null };
+  } catch (e) { store.del(STORE_PREFIX + key); return null; }
+}
+const shapeOk = a => isObj(a) && a.type === 'public-key' && typeof a.id === 'string' && isObj(a.response) && ['clientDataJSON', 'authenticatorData', 'signature'].every(k => typeof a.response[k] === 'string' && a.response[k].length > 0);
+
+// ------------------------------------------------------------------------------------------------ the page
+const $ = id => document.getElementById(id);
+const S = { cfg: null, req: null, promptHash: '', key: '', env: null, ch: null, saved: null, busy: false, fails: 0, assertion: null, body: null, token: '' };
+function mk(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
+function chip(text) { $('chip').textContent = text; }
+function problem(text) { $('problem').textContent = text; $('problem').hidden = false; $('card').hidden = true; $('result').hidden = true; chip('Cannot continue'); }
+function readConfig() {
+  const origin = $('cfg').getAttribute('content') || '';
+  const m = /connect-src ([^;]+)/.exec($('csp').getAttribute('content') || '');
+  if (!/^https:\/\/[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/.test(origin) || !m || m[1].trim() !== origin) throw new UserError('This page is not set up correctly.');
+  if (/\.invalid$/.test(origin)) throw new UserError('Not set up yet: the mailbox address has not been filled in.');
+  return { origin, url: origin + '/submit' };
+}
+function guard() {
+  if (AUTHORIZED !== null && (!Array.isArray(AUTHORIZED) || AUTHORIZED.length < 1)) throw new UserError('Not set up yet: no enrolled key is built into this page.');
+  if (window.top !== window.self) throw new UserError('Open this page directly, not inside another page.');
+  if (location.origin !== PAGE_ORIGIN || location.hostname !== RP_ID) throw new UserError('This page is not on its approved address.');
+  if (!window.isSecureContext || !window.crypto || !window.crypto.subtle || !window.PublicKeyCredential || !navigator.credentials) throw new UserError('This browser cannot do Face ID approvals here.');
+}
+function renderCard(readOnly) {
+  const r = S.req, e = S.env;
+  $('title').textContent = r.title;
+  $('where').textContent = r.project + '  /  ' + r.item + '  /  round ' + r.version;
+  $('prompt').textContent = r.prompt;
+  const det = $('det'); det.replaceChildren();
+  const add = (k, v) => { det.appendChild(mk('dt', '', k)); det.appendChild(mk('dd', '', v)); };
+  add('Decision code', receiptCode(e.decision_id));
+  add('Valid until', new Date(e.expires_at * 1000).toLocaleString());
+  add('Evidence items bound', String(e.evidence_sha256.length));
+  add('Prompt fingerprint', e.prompt_sha256.slice(0, 16));
+  add('Your key', e.owner_key_fingerprint);
+  $('card').hidden = false; $('problem').hidden = true;
+  $('go').hidden = !!readOnly; $('note').textContent = '';
+}
+async function prepare() {
+  const nonce = hex(crypto.getRandomValues(new Uint8Array(16)));
+  S.env = await buildEnvelope(S.req, nowSec(), nonce);
+  S.ch = await sha256Bytes(canonical(withoutId(S.env)));
+  if (hex(S.ch) !== S.env.decision_id) throw new UserError('Internal check failed.');
+  renderCard(false);
+  chip('Needs your OK'); $('go').disabled = false; $('go').textContent = 'Approve with Face ID';
+}
+function showResult(kind, title, detail, receiptText) {
+  $('result').hidden = false;
+  $('rstate').textContent = title; $('rstate').className = 'state ' + (kind === 'ok' ? 'st-ok' : kind === 'bad' ? 'st-bad' : 'st-wait');
+  $('rdetail').textContent = detail; $('rreceipt').textContent = receiptText || '';
+  chip(title === 'SENT' ? 'Sent' : title === 'NOT SENT' ? 'Not sent' : 'Sending');
+}
+function persist(state, receipt) {
+  const rec = { v: 1, id: S.env.decision_id, exp: S.env.expires_at, state, body: S.body, receipt: receipt || null };
+  store.set(STORE_PREFIX + S.key, JSON.stringify(rec));
+}
+function showSent(receipt, duplicate) {
+  $('go').hidden = true; $('retry').hidden = true; $('fallback').hidden = true; $('code').value = '';
+  let detail = 'The PC picks it up on its next check. You can close this page.';
+  if (duplicate) detail = 'Already received earlier (same decision). Nothing was approved twice. ' + detail;
+  if (S.env.issued_at - receipt.received_at > 120) detail += ' The clock on this phone looks ahead by more than 2 minutes; if the PC refuses it, fix the phone clock and ask again.';
+  showResult('ok', 'SENT', detail, 'Receipt ' + receiptCode(receipt.id));
+}
+let retryTimer = null;
+function showNotSent(res) {
+  $('go').hidden = true;
+  const parts = ['Signed on this phone, but not delivered yet.', res.msg];
+  if (res.retryable) parts.push('Sending again is safe: it cannot approve twice.');
+  showResult('bad', 'NOT SENT', parts.join(' '), 'Decision code ' + receiptCode(S.env.decision_id));
+  const rb = $('retry'); rb.hidden = !res.retryable;
+  if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+  const wait = res.wait || 0;
+  const tick = left => {
+    if (left > 0) { rb.disabled = true; rb.textContent = 'Send again in ' + left + ' s'; retryTimer = setTimeout(() => tick(left - 1), 1000); }
+    else { rb.disabled = false; rb.textContent = 'Send again'; }
+  };
+  if (res.retryable) tick(wait);
+  if (res.outage && S.fails >= 2) { $('code').value = S.token; $('fallback').hidden = false; } else { $('fallback').hidden = true; $('code').value = ''; }
+}
+async function deliver() {
+  showResult('wait', 'SENDING', 'Sending the signed decision. Keep this page open.', '');
+  $('retry').hidden = true;
+  let res;
+  for (let attempt = 0; ; attempt++) {
+    res = await postOnce(S.cfg.url, S.body, S.env.decision_id);
+    if (res.sent) break;
+    S.fails++;
+    if (!res.retryable || res.wait > 10 || attempt >= AUTO_DELAYS.length) break;
+    await sleep(AUTO_DELAYS[attempt]);
+  }
+  if (res.sent) { S.fails = 0; persist('sent', res.receipt); showSent(res.receipt, res.duplicate); } else showNotSent(res);
+}
+async function onGo() {
+  if (S.busy) return;
+  S.busy = true; $('go').disabled = true;
+  try {
+    if (nowSec() - S.env.issued_at > L.REFRESH_AFTER) {           // opened a while ago: new time and nonce, nothing signed
+      await prepare(); $('note').textContent = 'This page was open for a while, so it was refreshed. Tap again.'; return;
+    }
+    chip('Waiting for Face ID'); $('go').textContent = 'Waiting for Face ID';
+    let cred;
+    try { cred = await navigator.credentials.get({ publicKey: Object.assign({ challenge: S.ch, rpId: RP_ID, userVerification: 'required', timeout: 120000 }, allowOpt()) }); }
+    catch (e) { $('go').disabled = false; $('go').textContent = 'Approve with Face ID'; chip('Not signed'); $('note').textContent = 'Not signed. Nothing was sent.'; return; }
+    try { S.assertion = await assertionFrom(cred, S.ch); const b = bodyOf(S.env, S.assertion); S.body = b.text; S.token = b.token; }
+    catch (e) { $('go').disabled = false; $('go').textContent = 'Approve with Face ID'; chip('Not signed'); $('note').textContent = 'Not signed: the Face ID answer did not match this request. Nothing was sent. Try again.'; return; }
+    persist('signed', null);                                         // before sending: a reload can resume the SAME decision, never make a second one
+    $('go').hidden = true;
+    await deliver();
+  } catch (e) { problem('Something went wrong before anything was sent.'); }
+  finally { S.busy = false; }
+}
+async function onRetry() {
+  if (S.busy) return;
+  S.busy = true; $('retry').disabled = true;
+  try { await deliver(); } finally { S.busy = false; }
+}
+async function main() {
+  try {
+    guard();
+    S.cfg = readConfig();
+    S.req = parseRequest(location.hash);
+    S.promptHash = await sha256Hex(S.req.prompt);
+    S.key = await requestKey(S.req, S.promptHash);
+    sweep();
+    $('go').onclick = onGo; $('retry').onclick = onRetry;
+    $('copy').onclick = () => { $('code').select(); try { navigator.clipboard.writeText($('code').value); } catch (e) { /* ignore */ } };
+    S.saved = savedFor(S.key, S.req, S.promptHash);
+    if (S.saved) {
+      S.env = S.saved.env; S.assertion = S.saved.assertion; S.body = S.saved.body; S.token = tokenOf(S.env, S.assertion);
+      renderCard(true);
+      if (S.saved.state === 'sent' && S.saved.receipt && S.saved.receipt.id === S.env.decision_id) showSent(S.saved.receipt, false);
+      else showNotSent({ retryable: true, outage: false, wait: 0, msg: 'It was signed earlier and delivery was not confirmed.' });
+      return;
+    }
+    await prepare();
+  } catch (e) { problem(e instanceof UserError ? e.message : 'Cannot show this request.'); }
+}
+main();
+</script></body></html>
