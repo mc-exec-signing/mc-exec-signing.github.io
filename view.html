@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-ZVgbJJZdby9sARzk963FZOSIY3ukqb+t0xjdVpgX8cU='; style-src 'sha256-duHa83Dtlu9XndNJshW5OrtZ0HsBcPjjXPnFzSTUL2s='; connect-src https://mythos-approval-inbox.bluestem16173.workers.dev; base-uri 'none'; form-action 'none'; img-src 'none'">
+<meta name="mc-viewer" id="cfg" content="https://mythos-approval-inbox.bluestem16173.workers.dev">
+<title>View</title>
+<style>
+:root{color-scheme:light dark;--bg:#fff;--fg:#111;--mut:#555;--card:#f3f3f3;--line:#d4d4d4;--btn:#1a4fa0;--btnfg:#fff;--bad:#a01818}
+@media (prefers-color-scheme:dark){:root{--bg:#101010;--fg:#f0f0f0;--mut:#b0b0b0;--card:#1c1c1c;--line:#3a3a3a;--btn:#3a7bd5;--bad:#ff9a9a}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--fg);font:18px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:34em;margin:0 auto;padding:16px 16px 40px}
+h1{font-size:1.5em;margin:.2em 0 .1em}
+.mut{color:var(--mut);font-size:.9em;margin:.2em 0}
+.big{display:block;width:100%;min-height:76px;border:0;border-radius:16px;background:var(--btn);color:var(--btnfg);font:inherit;font-size:1.3em;font-weight:700;margin:.9em 0 .4em;padding:.6em 1em}
+.big:disabled{opacity:.55}
+#msg{margin:.8em 0;padding:10px 12px;border-radius:10px;background:var(--card);border:1px solid var(--line)}
+#msg.bad{color:var(--bad)}
+</style></head><body><main>
+<h1>View</h1>
+<p class="mut">Viewing only. This opens your review cards. It cannot approve, merge or publish anything.</p>
+<button class="big" id="go" type="button">Sign in to view</button>
+<div id="msg" role="status">Ready.</div>
+</main>
+<script>
+'use strict';
+const WORKER = document.getElementById('cfg').content;
+const RP_ID = 'mc-exec-signing.github.io';
+const PAGE_ORIGIN = 'https://mc-exec-signing.github.io';
+const AUTHORIZED = [{"id":"tpx4gNXy0pSGJ5bz28pzVg","transports":[]}];
+const $ = (id) => document.getElementById(id);
+const say = (t, bad) => { const m = $('msg'); m.textContent = t; m.className = bad ? 'bad' : ''; };
+const b64u = (buf) => { const u = new Uint8Array(buf); let s = ''; for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]); return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); };
+const unb64u = (s) => { if (typeof s !== 'string' || !/^[A-Za-z0-9_-]{1,2000}$/.test(s)) throw new Error('bad'); const p = s.replace(/-/g, '+').replace(/_/g, '/'); const t = atob(p + '==='.slice((p.length + 3) % 4)); const u = new Uint8Array(t.length); for (let i = 0; i < t.length; i++) u[i] = t.charCodeAt(i); return u; };
+const hex = (u) => Array.from(u, (x) => x.toString(16).padStart(2, '0')).join('');
+async function sha256Hex(text) { return hex(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))); }
+async function post(path, body, method) {
+  const r = await fetch(WORKER + path, Object.assign({ method: method || 'POST', mode: 'cors', credentials: 'omit', redirect: 'error', cache: 'no-store' }, method === 'GET' ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) }));
+  if (!r.ok) throw new Error('http ' + r.status);
+  return r.json();
+}
+async function assertionFrom(cred, challenge) {
+  const r = cred && cred.response;
+  if (!r || !r.authenticatorData || !r.clientDataJSON || !r.signature || typeof cred.id !== 'string') throw new Error('incomplete');
+  const cd = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array(r.clientDataJSON)));
+  if (cd.type !== 'webauthn.get' || cd.challenge !== challenge || cd.origin !== PAGE_ORIGIN) throw new Error('wrong challenge or site');
+  const ad = new Uint8Array(r.authenticatorData);
+  if (ad.length < 37 || hex(ad.subarray(0, 32)) !== await sha256Hex(RP_ID)) throw new Error('wrong site');
+  if ((ad[32] & 0x01) === 0 || (ad[32] & 0x04) === 0) throw new Error('no Face ID');
+  const a = { id: cred.id, rawId: b64u(cred.rawId), type: 'public-key',
+    response: { authenticatorData: b64u(ad), clientDataJSON: b64u(r.clientDataJSON), signature: b64u(r.signature) }, clientExtensionResults: {} };
+  if (r.userHandle && r.userHandle.byteLength) a.response.userHandle = b64u(r.userHandle);
+  return a;
+}
+let busy = false;
+async function onGo() {
+  if (busy) return;
+  busy = true; $('go').disabled = true;
+  try {
+    if (location.origin !== PAGE_ORIGIN) { say('This page only works on its own site.', true); return; }
+    if (!window.PublicKeyCredential || !navigator.credentials) { say('This browser cannot use Face ID here.', true); return; }
+    say('Asking for a one-time challenge...');
+    const c = await post('/view/challenge');
+    if (!c || !/^[0-9a-f]{32}$/.test(c.id || '') || typeof c.challenge !== 'string') throw new Error('bad challenge');
+    const chBytes = unb64u(c.challenge);
+    say('Use Face ID.');
+    let cred;
+    try { cred = await navigator.credentials.get({ publicKey: Object.assign({ challenge: chBytes, rpId: RP_ID, userVerification: 'required', timeout: 120000 }, AUTHORIZED === null ? {} : { allowCredentials: AUTHORIZED.map((a) => ({ type: 'public-key', id: unb64u(a.id) })) }) }); }
+    catch (e) { say('Not signed in. Nothing was opened.', true); return; }
+    const assertion = await assertionFrom(cred, c.challenge);
+    const l = await post('/view/login', { id: c.id, assertion });
+    if (!l || !/^[A-Za-z0-9_-]{43}$/.test(l.code || '')) throw new Error('bad code');
+    say('Opening your cards...');
+    location.assign(WORKER + '/view/start#code=' + l.code);
+    return;
+  } catch (e) { say('Could not sign in. Nothing was opened. Try again.', true); }
+  finally { busy = false; $('go').disabled = false; }
+}
+$('go').addEventListener('click', onGo);
+</script></body></html>
